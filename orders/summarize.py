@@ -1,17 +1,20 @@
 """스마트스토어 주문 엑셀 -> 부평/송도 취합표.
-사용: python3 summarize.py 결과.xlsx 주문1.xlsx [주문2.xlsx ...]
-여러 파일은 합치고 상품주문번호로 중복을 뺀다. 옵션 분류는 options.json."""
+사용: python3 summarize.py 결과.xlsx 기존=주문1.xlsx 신규=주문2.xlsx [신규=...]
+기존 = 송장을 이미 뽑은 미출고, 신규 = 송장을 안 뽑은 주문.
+상품주문번호가 겹치면 먼저 적은 파일 것만 남긴다.
+옵션 분류는 options.json: [구분, 묶은 제품, (확인 전이면) 물어볼 내용]"""
 import collections as C, json, pathlib, re, sys
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 # 스마트스토어 다운로드 파일의 열 위치 (0부터)
-LINE, ORDER, NAME, PRODUCT, PAID, OPTION, QTY, MEMO = 0, 1, 11, 12, 17, 21, 23, 52
+LINE, ORDER, NAME, PRODUCT, PAID, OPTION, QTY, PHONE, ADDRESS, MEMO = 0, 1, 11, 12, 17, 21, 23, 45, 47, 52
+KINDS = ['기존', '신규']
 GROUPS = ['두쫀쿠 일반', '두쫀쿠 대왕', '두쫀쿠 미니', '기타 쿠키', '모찌 케이크', '과일 모찌', '송도 기타', '확인 필요']
 PLACES = ['부평', '송도', '확인 필요']
 OPTIONS = json.loads((pathlib.Path(__file__).parent / 'options.json').read_text(encoding='utf-8'))
-DATE_REQUEST = re.compile(r'\d+\s*일|이후|날짜|까지|부재중|아무도')
+DATE_REQUEST = re.compile(r'\d+\s*일|이후|날짜|까지|아무도')
 
 
 def option(r):
@@ -19,7 +22,16 @@ def option(r):
 
 
 def classify(r):
-    return tuple(OPTIONS.get(option(r), ('확인 필요', option(r))))
+    """(구분, 묶은 제품)"""
+    return tuple(OPTIONS.get(option(r), ('확인 필요', option(r)))[:2])
+
+
+def question(r):
+    """사용자 확인이 아직 안 된 옵션이면 물어볼 내용"""
+    known = OPTIONS.get(option(r))
+    if known is None:
+        return '처음 보는 옵션이에요. 어떤 제품이고 어디서 나가나요?'
+    return known[2] if len(known) > 2 else ''
 
 
 def place(groups):
@@ -33,9 +45,10 @@ def place(groups):
     return '부평'
 
 
-def load(paths):
+def load(sources):
+    """[(종류, 경로)] -> [(종류, 행)]"""
     rows, dup = {}, 0
-    for p in paths:
+    for kind, p in sources:
         found = 0
         for r in load_workbook(p).active.iter_rows(values_only=True):
             if not re.fullmatch(r'\d{16}', str(r[LINE] or '')):
@@ -45,14 +58,22 @@ def load(paths):
             if not r[PAID] or not str(r[QTY]).isdigit():
                 sys.exit(f'{p}: 열 위치가 예상과 다릅니다 (상품주문 {r[LINE]})')
             found += 1
-            dup += str(r[LINE]) in rows
-            rows[str(r[LINE])] = r
-        print(f'{p}: {found}건')
+            if str(r[LINE]) in rows:
+                dup += 1
+            else:
+                rows[str(r[LINE])] = (kind, r)
+        print(f'{kind} {p}: {found}건')
     print(f'중복 {dup}건 제외, 총 {len(rows)}건')
-    first = {}
-    for r in rows.values():
-        first[r[ORDER]] = min(str(r[PAID]), first.get(r[ORDER], '9'))
-    return sorted(rows.values(), key=lambda r: (first[r[ORDER]], str(r[ORDER]), str(r[LINE])))
+    return list(rows.values())
+
+
+def pack(rows):
+    """같은 종류 안에서 받는 사람·전화·주소가 같으면 한 상자. 기존 먼저, 결제일시 순."""
+    boxes = C.defaultdict(list)
+    for kind, r in rows:
+        boxes[kind, r[NAME], r[PHONE], r[ADDRESS]].append(r)
+    boxes = [(k[0], sorted(v, key=lambda r: (str(r[PAID]), str(r[LINE])))) for k, v in boxes.items()]
+    return sorted(boxes, key=lambda b: (KINDS.index(b[0]), str(b[1][0][PAID]), str(b[1][0][ORDER])))
 
 
 FONT = '맑은 고딕'
@@ -85,25 +106,29 @@ def sheet(wb, title, cols, top=1):
     return ws
 
 
-def main(out, paths):
-    rows = load(paths)
-    kinds = {r[LINE]: classify(r) for r in rows}
-    orders = C.OrderedDict()
-    for r in rows:
-        orders.setdefault(r[ORDER], []).append(r)
-    where = {o: place({kinds[r[LINE]][0] for r in v}) for o, v in orders.items()}
-    dated = {o for o, v in orders.items() if any(DATE_REQUEST.search(str(r[MEMO] or '')) for r in v)}
-    split = {p: [r for r in rows if where[r[ORDER]] == p] for p in PLACES}
-    total = C.Counter()
-    for r in rows:
-        total[kinds[r[LINE]]] += int(r[QTY])
+def main(out, sources):
+    boxes = [(kind, place({classify(r)[0] for r in v}), v) for kind, v in pack(load(sources))]
+    everything = [r for *_, v in boxes for r in v]
+    total, asks = C.Counter(), C.Counter()
+    for r in everything:
+        total[classify(r)] += int(r[QTY])
+        if question(r):
+            asks[option(r), *classify(r), question(r)] += int(r[QTY])
+    unsure = {k[2] for k in asks}
 
     wb = Workbook()
     wb.remove(wb.active)
-    ws = sheet(wb, '취합표', [('구분', 18), ('제품', 34), ('부평', 11), ('송도', 11), ('확인 필요', 11), ('합계', 11)], 4)
-    ws['A1'], ws['A1'].font = f'주문 취합표 ({len(rows)}건)', Font(name=FONT, bold=True, size=14)
-    ws['A2'], ws['A2'].font = f'결제 {rows[0][PAID]} ~ {max(str(r[PAID]) for r in rows)}', Font(name=FONT)
-    write(ws, 5, ['주문(택배) 수', ''] + [list(where.values()).count(p) for p in PLACES] + ['=SUM(C5:E5)'], YELLOW, True)
+    ws = sheet(wb, '취합표', [('구분', 18), ('제품', 34), ('부평 기존', 11), ('부평 신규', 11), ('부평 합계', 11), ('송도 기존', 11),
+                           ('송도 신규', 11), ('송도 합계', 11), ('확인 필요', 11), ('전체 합계', 11)], 4)
+    ws['A1'], ws['A1'].font = f'주문 취합표 (상품주문 {len(everything)}건)', Font(name=FONT, bold=True, size=14)
+    ws['A2'], ws['A2'].font = '기존 = 송장 뽑은 미출고 / 신규 = 송장 안 뽑은 주문 / 노란색 = 이름 확인 전', Font(name=FONT)
+    count = C.Counter((p, k) for k, p, _ in boxes)
+
+    def line(n, label, cell, *style):
+        b, s = ([cell(p, k) for k in KINDS] for p in PLACES[:2])
+        write(ws, n, [*label, *b, f'=C{n}+D{n}', *s, f'=F{n}+G{n}', cell(PLACES[2], None), f'=E{n}+H{n}+I{n}'], *style)
+
+    line(5, ['택배 상자 수', ''], lambda p, k: count[p, k] if k else sum(count[p, x] for x in KINDS), YELLOW, True)
     n, subs = 6, []
     for g in GROUPS:
         items = sorted((k for k in total if k[0] == g), key=lambda k: -total[k])
@@ -111,36 +136,43 @@ def main(out, paths):
             continue
         start = n
         for _, name in items:
-            sums = [f"=SUMIFS('{p} 주문'!$G:$G,'{p} 주문'!$F:$F,$B{n})" for p in PLACES]
-            write(ws, n, [g, name, *sums, f'=SUM(C{n}:E{n})'])
+            line(n, [g, name], lambda p, k: f"=SUMIFS('{p} 주문'!$H:$H,'{p} 주문'!$G:$G,$B{n}"
+                 + (f",'{p} 주문'!$B:$B,\"{k}\")" if k else ')'), YELLOW if name in unsure else None)
             n += 1
-        write(ws, n, [g + ' 소계', ''] + [f'=SUM({c}{start}:{c}{n - 1})' for c in 'CDEF'], BLUE, True)
+        write(ws, n, [g + ' 소계', ''] + [f'=SUM({c}{start}:{c}{n - 1})' for c in 'CDEFGHIJ'], BLUE, True)
         subs.append(n)
         n += 1
-    write(ws, n, ['제품 합계', ''] + ['=' + '+'.join(f'{c}{s}' for s in subs) for c in 'CDEF'], YELLOW, True)
+    write(ws, n, ['제품 합계', ''] + ['=' + '+'.join(f'{c}{s}' for s in subs) for c in 'CDEFGHIJ'], YELLOW, True)
 
-    ws = sheet(wb, '배송 날짜 요청', [('결제일시', 18), ('주문번호', 20), ('수취인', 12), ('배송메시지', 70), ('출고지', 12)])
-    for i, o in enumerate(sorted(dated, key=list(orders).index), 2):
-        r = orders[o][0]
-        write(ws, i, [r[PAID], o, r[NAME], r[MEMO], where[o]])
+    ws = sheet(wb, '이름 확인', [('스토어 옵션명', 48), ('구분', 16), ('지금 적은 이름', 34), ('수량', 8), ('확인할 내용', 46), ('답', 24)])
+    for i, ((o, g, name, q), c) in enumerate(asks.items(), 2):
+        write(ws, i, [o, g, name, c, q, None])
+
+    dated = {id(v) for *_, v in boxes if any(DATE_REQUEST.search(str(r[MEMO] or '')) for r in v)}
+    ws = sheet(wb, '배송 날짜 요청', [('종류', 8), ('결제일시', 18), ('주문번호', 20), ('수취인', 12), ('배송메시지', 70), ('출고지', 12)])
+    for i, (kind, p, v) in enumerate((b for b in boxes if id(b[2]) in dated), 2):
+        r = next(r for r in v if DATE_REQUEST.search(str(r[MEMO] or '')))
+        write(ws, i, [kind, r[PAID], r[ORDER], r[NAME], r[MEMO], p])
 
     for p in PLACES:
-        ws = sheet(wb, p + ' 주문', [('순번', 7), ('결제일시', 17), ('주문번호', 20), ('수취인', 12), ('스토어 옵션명', 32),
+        ws = sheet(wb, p + ' 주문', [('순번', 7), ('종류', 8), ('결제일시', 17), ('주문번호', 20), ('수취인', 12), ('스토어 옵션명', 32),
                                     ('묶은 제품', 34), ('수량', 8), ('배송메시지', 46)])
-        no = {}
-        for i, r in enumerate(split[p], 2):
-            k = no.setdefault(r[ORDER], len(no) + 1)
-            write(ws, i, [k, r[PAID], r[ORDER], r[NAME], option(r), kinds[r[LINE]][1], int(r[QTY]), r[MEMO]],
-                  YELLOW if r[ORDER] in dated else BLUE if k % 2 else None, wrap=(8,))
+        i = 2
+        for no, (kind, _, v) in enumerate((b for b in boxes if b[1] == p), 1):
+            for r in v:
+                write(ws, i, [no, kind, r[PAID], r[ORDER], r[NAME], option(r), classify(r)[1], int(r[QTY]), r[MEMO]],
+                      YELLOW if id(v) in dated else BLUE if no % 2 else None, wrap=(9,))
+                i += 1
         ws.auto_filter.ref = ws.dimensions
     wb.save(out)
 
-    print('택배:', dict(C.Counter(where.values())), '제품 수:', sum(total.values()))
-    print('날짜 요청 주문:', len(dated))
-    print('처음 보는 옵션:', [k[1] for k in total if k[0] == '확인 필요'] or '없음')
+    print('택배 상자:', dict(count), '제품 수:', sum(total.values()))
+    print('여러 주문을 한 상자로:', [v[0][NAME] for *_, v in boxes if len({r[ORDER] for r in v}) > 1])
+    print('날짜 요청:', len(dated), '확인할 옵션:', len(asks))
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 3:
+    given = [a.split('=', 1) for a in sys.argv[2:]]
+    if not given or any(len(a) != 2 or a[0] not in KINDS for a in given):
         sys.exit(__doc__)
-    main(sys.argv[1], sys.argv[2:])
+    main(sys.argv[1], given)
