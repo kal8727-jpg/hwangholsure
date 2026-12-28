@@ -11,7 +11,7 @@ from openpyxl.utils import get_column_letter
 # 스마트스토어 다운로드 파일의 열 위치 (0부터)
 LINE, ORDER, NAME, PRODUCT, PAID, OPTION, QTY, PHONE, PHONE2, ADDRESS, ZIP, MEMO = 0, 1, 11, 12, 17, 21, 23, 45, 46, 47, 51, 52
 KINDS = ['기존', '신규']
-GROUPS = ['두쫀쿠 일반', '두쫀쿠 대왕', '두쫀쿠 미니', '기타 쿠키', '모찌 케이크', '과일 모찌', '송도 기타', '확인 필요']
+GROUPS = ['두쫀쿠 일반', '두쫀쿠 대왕', '두쫀쿠 미니', '부평 기타', '모찌 케이크', '과일 모찌', '송도 기타', '확인 필요']
 PLACES = ['부평', '송도', '확인 필요']
 OPTIONS = json.loads((pathlib.Path(__file__).parent / 'options.json').read_text(encoding='utf-8'))
 DATE_REQUEST = re.compile(r'\d+\s*일|이후|날짜|까지|아무도')
@@ -21,14 +21,34 @@ def option(r):
     return str(r[OPTION] or r[PRODUCT]).split(': ')[-1].strip()
 
 
+def plain(name):
+    """표기만 다른 이름을 같게: 띄어쓰기, new, 황홀스레, 중량·알 수·행사 표시, 두바이쫀득쿠키=두쫀쿠"""
+    name = re.sub(r'\((\d+g|5알|리뉴얼|런칭특가)\)|\s|^new|황홀스레', '', name)
+    return re.sub(r'^new', '', name).replace('두바이쫀득쿠키', '두쫀쿠')
+
+
+ALIASES = C.defaultdict(set)
+for _k, _v in OPTIONS.items():
+    ALIASES[plain(_k)].add(tuple(_v))
+
+
+def lookup(r):
+    """분류표에 있으면 그대로, 표기만 다르면 같은 제품으로, 아니면 None"""
+    name = option(r)
+    if name in OPTIONS:
+        return OPTIONS[name]
+    same = ALIASES.get(plain(name), ())
+    return next(iter(same)) if len(same) == 1 else None
+
+
 def classify(r):
     """(구분, 묶은 제품)"""
-    return tuple(OPTIONS.get(option(r), ('확인 필요', option(r)))[:2])
+    return tuple((lookup(r) or ('확인 필요', option(r)))[:2])
 
 
 def question(r):
     """사용자 확인이 아직 안 된 옵션이면 물어볼 내용"""
-    known = OPTIONS.get(option(r))
+    known = lookup(r)
     if known is None:
         return '처음 보는 옵션이에요. 어떤 제품이고 어디서 나가나요?'
     return known[2] if len(known) > 2 else ''
@@ -193,6 +213,7 @@ def main(out, sources):
 
     print('택배 상자:', dict(count), '제품 수:', sum(total.values()))
     print('여러 주문을 한 상자로:', [v[0][NAME] for *_, v in boxes if len({r[ORDER] for r in v}) > 1])
+    print('표기만 달라 자동으로 합친 옵션:', {option(r): classify(r)[1] for r in everything if option(r) not in OPTIONS and lookup(r)})
     print('날짜 요청:', len(dated), '확인할 옵션:', len(asks))
 
 
