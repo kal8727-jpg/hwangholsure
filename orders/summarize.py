@@ -127,12 +127,12 @@ def sheet(wb, title, cols, top=1):
 
 
 def shipping(out, p, boxes, dated):
-    """출고지별 택배 목록 (한 상자에 한 줄). 신규와 기존은 시트를 나눈다."""
-    if not boxes:
-        return
-    wb = Workbook()
-    wb.remove(wb.active)
-    for kind, title in (('신규', '신규 (송장 뽑을 것)'), ('기존', '기존 (송장 이미 뽑음)')):
+    """출고지별 택배 목록 (한 상자에 한 줄). 송장이 중복 출력되지 않게 신규와 기존은 파일을 나눈다."""
+    for kind, title in (('신규', '신규_송장뽑기'), ('기존', '기존_송장뽑지마세요')):
+        if not any(b[0] == kind for b in boxes):
+            continue
+        wb = Workbook()
+        wb.remove(wb.active)
         ws = sheet(wb, title, [('순번', 6), ('받는분', 12), ('전화번호', 16), ('전화번호2', 16), ('우편번호', 10), ('주소', 56), ('내용물', 48),
                                ('총 수량', 9), ('배송메시지', 34), ('결제일시', 17), ('주문번호', 22)])
         for i, v in enumerate((b[2] for b in boxes if b[0] == kind), 2):
@@ -145,7 +145,7 @@ def shipping(out, p, boxes, dated):
                           '\n'.join(dict.fromkeys(str(r[ORDER]) for r in v))], YELLOW if id(v) in dated else None, wrap=(6, 7, 9, 11))
             ws.row_dimensions[i].height = 17 * max(2, len(items))
         ws.auto_filter.ref = ws.dimensions
-    wb.save(out.with_name(f'{out.stem}_{p}_택배목록.xlsx'))
+        wb.save(out.with_name(f'{out.stem}_{p}_{title}.xlsx'))
 
 
 def main(out, sources):
