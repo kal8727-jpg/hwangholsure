@@ -9,7 +9,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 # 스마트스토어 다운로드 파일의 열 위치 (0부터)
-LINE, ORDER, NAME, PRODUCT, PAID, OPTION, QTY, PHONE, ADDRESS, MEMO = 0, 1, 11, 12, 17, 21, 23, 45, 47, 52
+LINE, ORDER, NAME, PRODUCT, PAID, OPTION, QTY, PHONE, PHONE2, ADDRESS, ZIP, MEMO = 0, 1, 11, 12, 17, 21, 23, 45, 46, 47, 51, 52
 KINDS = ['기존', '신규']
 GROUPS = ['두쫀쿠 일반', '두쫀쿠 대왕', '두쫀쿠 미니', '기타 쿠키', '모찌 케이크', '과일 모찌', '송도 기타', '확인 필요']
 PLACES = ['부평', '송도', '확인 필요']
@@ -106,6 +106,28 @@ def sheet(wb, title, cols, top=1):
     return ws
 
 
+def shipping(out, p, boxes, dated):
+    """출고지별 택배 목록 (한 상자에 한 줄). 신규와 기존은 시트를 나눈다."""
+    if not boxes:
+        return
+    wb = Workbook()
+    wb.remove(wb.active)
+    for kind, title in (('신규', '신규 (송장 뽑을 것)'), ('기존', '기존 (송장 이미 뽑음)')):
+        ws = sheet(wb, title, [('순번', 6), ('받는분', 12), ('전화번호', 16), ('전화번호2', 16), ('우편번호', 10), ('주소', 56), ('내용물', 48),
+                               ('총 수량', 9), ('배송메시지', 34), ('결제일시', 17), ('주문번호', 22)])
+        for i, v in enumerate((b[2] for b in boxes if b[0] == kind), 2):
+            items = C.Counter()
+            for r in v:
+                items[classify(r)[1]] += int(r[QTY])
+            memo = ' / '.join(dict.fromkeys(str(r[MEMO]) for r in v if r[MEMO]))
+            write(ws, i, [i - 1, v[0][NAME], v[0][PHONE], v[0][PHONE2], str(v[0][ZIP]), v[0][ADDRESS],
+                          '\n'.join(f'{n} x {q}' for n, q in items.items()), sum(items.values()), memo or None, v[0][PAID],
+                          '\n'.join(dict.fromkeys(str(r[ORDER]) for r in v))], YELLOW if id(v) in dated else None, wrap=(6, 7, 9, 11))
+            ws.row_dimensions[i].height = 17 * max(2, len(items))
+        ws.auto_filter.ref = ws.dimensions
+    wb.save(out.with_name(f'{out.stem}_{p}_택배목록.xlsx'))
+
+
 def main(out, sources):
     boxes = [(kind, place({classify(r)[0] for r in v}), v) for kind, v in pack(load(sources))]
     everything = [r for *_, v in boxes for r in v]
@@ -156,15 +178,18 @@ def main(out, sources):
 
     for p in PLACES:
         ws = sheet(wb, p + ' 주문', [('순번', 7), ('종류', 8), ('결제일시', 17), ('주문번호', 20), ('수취인', 12), ('스토어 옵션명', 32),
-                                    ('묶은 제품', 34), ('수량', 8), ('배송메시지', 46)])
+                                    ('묶은 제품', 34), ('수량', 8), ('배송메시지', 46), ('전화번호', 16), ('우편번호', 10), ('주소', 70)])
         i = 2
         for no, (kind, _, v) in enumerate((b for b in boxes if b[1] == p), 1):
             for r in v:
-                write(ws, i, [no, kind, r[PAID], r[ORDER], r[NAME], option(r), classify(r)[1], int(r[QTY]), r[MEMO]],
-                      YELLOW if id(v) in dated else BLUE if no % 2 else None, wrap=(9,))
+                write(ws, i, [no, kind, r[PAID], r[ORDER], r[NAME], option(r), classify(r)[1], int(r[QTY]), r[MEMO],
+                              r[PHONE], str(r[ZIP]), r[ADDRESS]],
+                      YELLOW if id(v) in dated else BLUE if no % 2 else None, wrap=(9, 12))
                 i += 1
         ws.auto_filter.ref = ws.dimensions
     wb.save(out)
+    for p in PLACES:
+        shipping(pathlib.Path(out), p, [b for b in boxes if b[1] == p], dated)
 
     print('택배 상자:', dict(count), '제품 수:', sum(total.values()))
     print('여러 주문을 한 상자로:', [v[0][NAME] for *_, v in boxes if len({r[ORDER] for r in v}) > 1])
